@@ -2132,9 +2132,9 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "uhttp"
-version = "0.36.0"
+version = "0.37.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98c08e0da65491e53f7925f03e888b3af807a74d29475173ad8e7bff3bdbb310"
+checksum = "ba200a15ae9aa9dff30f024a6741f1ecc5dcd445f8cffac5369c7582dc477a3c"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
