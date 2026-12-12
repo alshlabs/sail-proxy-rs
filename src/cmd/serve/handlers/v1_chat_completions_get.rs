@@ -251,6 +251,7 @@ async fn wait_for_completion(
 
 fn completion_window(body: &Value) -> Option<sail::CompletionWindow> {
   match body["model"].as_str() {
+    Some("deepseek-flash") => Some(sail::CompletionWindow::Asap),
     Some("deepseek-flash-flex") => Some(sail::CompletionWindow::Flex),
     Some("deepseek-flash-balanced") => Some(sail::CompletionWindow::Balanced),
     _ => None,

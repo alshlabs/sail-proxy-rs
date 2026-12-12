@@ -307,6 +307,7 @@ pub struct SailResponse {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompletionWindow {
+  Asap,
   Balanced,
   Flex,
 }
@@ -316,13 +317,8 @@ struct BackgroundRequest<'a> {
   #[serde(flatten)]
   request: &'a CreateResponseRequest,
   background: bool,
-  metadata: Metadata,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct Metadata {
   #[serde(skip_serializing_if = "Option::is_none")]
-  completion_window: Option<CompletionWindow>,
+  service_tier: Option<CompletionWindow>,
 }
 
 pub async fn create_background_response(
@@ -339,8 +335,11 @@ pub async fn create_background_response(
     .header("Idempotency-Key", idempotency_key)
     .json(&BackgroundRequest {
       request,
-      background: completion_window.is_some(),
-      metadata: Metadata { completion_window },
+      background: matches!(
+        completion_window,
+        Some(CompletionWindow::Balanced | CompletionWindow::Flex)
+      ),
+      service_tier: completion_window,
     })
     .send()
     .await?;
