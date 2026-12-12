@@ -6,6 +6,11 @@ const TOKEN = process.env.SAIL_API_KEY
 console.log(await chat(
     'http://localhost:9090/v1', 
     TOKEN,
-    "deepseek-flash",
+    // "deepseek-flash",
+    // "deepseek-flash-balanced",
+    // "deepseek-flash-flex",
+    // "glm",
+    // "glm-balanced",
+    "glm-flex",
     'Hellooo'
 ))

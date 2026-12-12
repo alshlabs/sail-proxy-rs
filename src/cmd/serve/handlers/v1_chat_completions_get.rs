@@ -251,9 +251,11 @@ async fn wait_for_completion(
 
 fn completion_window(body: &Value) -> Option<sail::CompletionWindow> {
   match body["model"].as_str() {
-    Some("deepseek-flash") => Some(sail::CompletionWindow::Asap),
-    Some("deepseek-flash-flex") => Some(sail::CompletionWindow::Flex),
-    Some("deepseek-flash-balanced") => Some(sail::CompletionWindow::Balanced),
+    Some("deepseek-flash" | "glm-latest") => Some(sail::CompletionWindow::Asap),
+    Some("deepseek-flash-flex" | "glm-latest-flex") => Some(sail::CompletionWindow::Flex),
+    Some("deepseek-flash-balanced" | "glm-latest-balanced") => {
+      Some(sail::CompletionWindow::Balanced)
+    }
     _ => None,
   }
 }
@@ -318,7 +320,11 @@ fn to_sail_request(body: &Value) -> anyhow::Result<sail::CreateResponseRequest> 
     parallel_tool_calls: body["parallel_tool_calls"].as_bool(),
     max_output_tokens: body["max_completion_tokens"]
       .as_u64()
-      .or(body["max_tokens"].as_u64()),
+      .or(body["max_tokens"].as_u64())
+      .or(match body["model"].as_str() {
+        Some("glm-latest" | "glm-latest-balanced" | "glm-latest-flex") => Some(32000),
+        _ => None,
+      }),
     temperature: body["temperature"].as_f64(),
     top_p: body["top_p"].as_f64(),
     text,
