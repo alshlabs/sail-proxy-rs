@@ -9,8 +9,8 @@ console.log(await chat(
     // "deepseek-flash",
     // "deepseek-flash-balanced",
     // "deepseek-flash-flex",
-    // "glm",
-    // "glm-balanced",
-    "glm-flex",
+    // "glm-latest",
+    // "glm-latest-balanced",
+    "glm-latest-flex",
     'Hellooo'
 ))

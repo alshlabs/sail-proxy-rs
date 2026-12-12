@@ -311,6 +311,15 @@ fn to_sail_request(body: &Value) -> anyhow::Result<sail::CreateResponseRequest> 
       generate_summary: Some(sail::ReasoningSummary::Auto),
     });
 
+  let glm = matches!(
+    body["model"].as_str(),
+    Some("glm-latest" | "glm-latest-balanced" | "glm-latest-flex")
+  );
+  let deepseek = matches!(
+    body["model"].as_str(),
+    Some("deepseek-flash" | "deepseek-flash-balanced" | "deepseek-flash-flex")
+  );
+
   Ok(sail::CreateResponseRequest {
     model: match_alias(&required_str(&body["model"], "model")?).to_string(),
     input,
@@ -321,12 +330,14 @@ fn to_sail_request(body: &Value) -> anyhow::Result<sail::CreateResponseRequest> 
     max_output_tokens: body["max_completion_tokens"]
       .as_u64()
       .or(body["max_tokens"].as_u64())
-      .or(match body["model"].as_str() {
-        Some("glm-latest" | "glm-latest-balanced" | "glm-latest-flex") => Some(32000),
-        _ => None,
-      }),
-    temperature: body["temperature"].as_f64(),
-    top_p: body["top_p"].as_f64(),
+      .or(glm.then_some(32000)),
+    temperature: body["temperature"]
+      .as_f64()
+      .or((glm || deepseek).then_some(1.0)),
+    top_p: body["top_p"]
+      .as_f64()
+      .or(glm.then_some(0.95))
+      .or(deepseek.then_some(1.0)),
     text,
     reasoning,
     user: body["user"].as_str().map(str::to_string),
