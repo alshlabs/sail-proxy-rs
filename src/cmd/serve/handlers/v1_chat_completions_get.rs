@@ -10,6 +10,7 @@ use uhttp::Response;
 use super::HandlerContext;
 use super::internal::access_token;
 use super::internal::match_alias;
+use super::internal::split_lora;
 use crate::platform::sail;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -43,7 +44,16 @@ async fn handle_blocking(
   body: serde_json::Value,
   access_token: &str,
 ) -> uhttp::HandlerResult {
-  let request = match to_sail_request(&body) {
+  let (alias, lora) = match body["model"]
+    .as_str()
+    .context("missing model")
+    .and_then(split_lora)
+  {
+    Ok(model) => model,
+    Err(error) => return error_response(res, 400, "invalid_request_error", &error),
+  };
+
+  let request = match to_sail_request(&body, alias) {
     Ok(request) => request,
     Err(error) => return error_response(res, 400, "invalid_request_error", &error),
   };
@@ -54,7 +64,8 @@ async fn handle_blocking(
     &ctx.sail_api_base,
     access_token,
     &idempotency_key,
-    completion_window(&body),
+    completion_window(alias),
+    lora,
     &request,
   )
   .await
@@ -106,7 +117,16 @@ async fn handle_stream(
   body: serde_json::Value,
   access_token: &str,
 ) -> uhttp::HandlerResult {
-  let request = match to_sail_request(&body) {
+  let (alias, lora) = match body["model"]
+    .as_str()
+    .context("missing model")
+    .and_then(split_lora)
+  {
+    Ok(model) => model,
+    Err(error) => return error_response(res, 400, "invalid_request_error", &error),
+  };
+
+  let request = match to_sail_request(&body, alias) {
     Ok(request) => request,
     Err(error) => return error_response(res, 400, "invalid_request_error", &error),
   };
@@ -117,7 +137,8 @@ async fn handle_stream(
     &ctx.sail_api_base,
     access_token,
     &idempotency_key,
-    completion_window(&body),
+    completion_window(alias),
+    lora,
     &request,
   )
   .await
@@ -249,18 +270,19 @@ async fn wait_for_completion(
   Ok(response)
 }
 
-fn completion_window(body: &Value) -> Option<sail::CompletionWindow> {
-  match body["model"].as_str() {
-    Some("deepseek-flash" | "glm-latest") => Some(sail::CompletionWindow::Asap),
-    Some("deepseek-flash-flex" | "glm-latest-flex") => Some(sail::CompletionWindow::Flex),
-    Some("deepseek-flash-balanced" | "glm-latest-balanced") => {
-      Some(sail::CompletionWindow::Balanced)
-    }
+fn completion_window(alias: &str) -> Option<sail::CompletionWindow> {
+  match alias {
+    "deepseek-flash" | "glm-latest" => Some(sail::CompletionWindow::Asap),
+    "deepseek-flash-flex" | "glm-latest-flex" => Some(sail::CompletionWindow::Flex),
+    "deepseek-flash-balanced" | "glm-latest-balanced" => Some(sail::CompletionWindow::Balanced),
     _ => None,
   }
 }
 
-fn to_sail_request(body: &Value) -> anyhow::Result<sail::CreateResponseRequest> {
+fn to_sail_request(
+  body: &Value,
+  alias: &str,
+) -> anyhow::Result<sail::CreateResponseRequest> {
   let mut input = Vec::new();
   for message in body["messages"].as_array().context("missing messages")? {
     push_input_items(&mut input, message)?;
@@ -312,16 +334,16 @@ fn to_sail_request(body: &Value) -> anyhow::Result<sail::CreateResponseRequest> 
     });
 
   let glm = matches!(
-    body["model"].as_str(),
-    Some("glm-latest" | "glm-latest-balanced" | "glm-latest-flex")
+    alias,
+    "glm-latest" | "glm-latest-balanced" | "glm-latest-flex"
   );
   let deepseek = matches!(
-    body["model"].as_str(),
-    Some("deepseek-flash" | "deepseek-flash-balanced" | "deepseek-flash-flex")
+    alias,
+    "deepseek-flash" | "deepseek-flash-balanced" | "deepseek-flash-flex"
   );
 
   Ok(sail::CreateResponseRequest {
-    model: match_alias(&required_str(&body["model"], "model")?).to_string(),
+    model: match_alias(alias).to_string(),
     input,
     instructions: None,
     tools,

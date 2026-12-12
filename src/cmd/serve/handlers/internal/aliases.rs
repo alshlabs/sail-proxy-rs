@@ -6,3 +6,11 @@ pub fn match_alias(input: &str) -> &str {
     v => v,
   }
 }
+
+pub fn split_lora(input: &str) -> anyhow::Result<(&str, Option<&str>)> {
+  match input.split_once('+') {
+    None => Ok((input, None)),
+    Some((_, lora)) if lora.contains('+') => anyhow::bail!("only one LoRA is supported"),
+    Some((alias, lora)) => Ok((alias, Some(lora))),
+  }
+}

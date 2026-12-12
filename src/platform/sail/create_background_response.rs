@@ -319,6 +319,13 @@ struct BackgroundRequest<'a> {
   background: bool,
   #[serde(skip_serializing_if = "Option::is_none")]
   service_tier: Option<CompletionWindow>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  metadata: Option<Metadata<'a>>,
+}
+
+#[derive(Serialize)]
+struct Metadata<'a> {
+  lora: &'a str,
 }
 
 pub async fn create_background_response(
@@ -327,6 +334,7 @@ pub async fn create_background_response(
   api_key: &str,
   idempotency_key: &str,
   completion_window: Option<CompletionWindow>,
+  lora: Option<&str>,
   request: &CreateResponseRequest,
 ) -> anyhow::Result<SailResponse> {
   let res = client
@@ -340,6 +348,7 @@ pub async fn create_background_response(
         Some(CompletionWindow::Balanced | CompletionWindow::Flex)
       ),
       service_tier: completion_window,
+      metadata: lora.map(|lora| Metadata { lora }),
     })
     .send()
     .await?;
