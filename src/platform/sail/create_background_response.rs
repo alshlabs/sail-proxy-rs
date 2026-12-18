@@ -378,6 +378,7 @@ pub async fn create_streaming_response(
 
   let mut events = ResponseStream {
     res,
+    headers_at: std::time::Instant::now(),
     buffer: Vec::new(),
     data: String::new(),
   };
@@ -425,7 +426,13 @@ async fn send(
   let status = res.status();
   if !status.is_success() {
     let text = res.text().await.unwrap_or_default();
-    anyhow::bail!("Create failed: HTTP {status} {text}");
+    return Err(
+      HttpError {
+        status: status.as_u16(),
+        message: format!("Create failed: HTTP {status} {text}"),
+      }
+      .into(),
+    );
   }
 
   Ok(res)
@@ -465,13 +472,36 @@ pub enum StreamEvent {
   Unknown,
 }
 
+/// A non-success HTTP status from Sail; `message` includes the response body.
+#[derive(Debug)]
+pub struct HttpError {
+  pub status: u16,
+  message: String,
+}
+
+impl std::fmt::Display for HttpError {
+  fn fmt(
+    &self,
+    f: &mut std::fmt::Formatter<'_>,
+  ) -> std::fmt::Result {
+    f.write_str(&self.message)
+  }
+}
+
+impl std::error::Error for HttpError {}
+
 pub struct ResponseStream {
   res: reqwest::Response,
+  headers_at: std::time::Instant,
   buffer: Vec<u8>,
   data: String,
 }
 
 impl ResponseStream {
+  pub fn headers_at(&self) -> std::time::Instant {
+    self.headers_at
+  }
+
   pub async fn next(&mut self) -> anyhow::Result<Option<StreamEvent>> {
     loop {
       let Some(end) = self.buffer.iter().position(|byte| *byte == b'\n') else {
@@ -521,7 +551,13 @@ pub async fn get_response(
   }
   if !status.is_success() {
     let text = res.text().await.unwrap_or_default();
-    anyhow::bail!("Retrieve failed: HTTP {} {text}", status.as_u16());
+    return Err(
+      HttpError {
+        status: status.as_u16(),
+        message: format!("Retrieve failed: HTTP {} {text}", status.as_u16()),
+      }
+      .into(),
+    );
   }
 
   Ok(Some(res.json::<SailResponse>().await?))

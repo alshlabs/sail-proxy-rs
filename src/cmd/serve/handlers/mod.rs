@@ -7,4 +7,5 @@ pub use self::v1_chat_completions_get::v1_chat_completions_post;
 pub struct HandlerContext {
   pub sail_api_base: String,
   pub client: reqwest::Client,
+  pub gap_threshold: std::time::Duration,
 }

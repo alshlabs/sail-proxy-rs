@@ -8,6 +8,8 @@ use uhttp::Request;
 use uhttp::Response;
 
 use super::HandlerContext;
+use super::internal::Delta;
+use super::internal::Summary;
 use super::internal::access_token;
 use super::internal::match_alias;
 use super::internal::split_lora;
@@ -20,20 +22,43 @@ pub async fn v1_chat_completions_post(
   res: Response,
   ctx: HandlerContext,
 ) -> uhttp::HandlerResult {
-  let body = uhttp::body::json::<serde_json::Value>(&mut req.body).await?;
+  let mut summary = Summary::new(
+    req
+      .headers
+      .get("x-request-id")
+      .and_then(|v| v.to_str().ok()),
+    ctx.gap_threshold,
+  );
+  let bytes = match uhttp::body::bytes(&mut req.body).await {
+    Ok(bytes) => bytes,
+    Err(error) => {
+      summary.proxy_error("read_body");
+      return Err(error.into());
+    }
+  };
+  summary.in_bytes = bytes.len();
+  let body = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+    Ok(body) => body,
+    Err(error) => {
+      summary.proxy_error("invalid_json");
+      return Err(error.into());
+    }
+  };
   let access_token = match access_token(&req) {
     Ok(token) => token,
-    Err(error) => return error_response(res, 401, "invalid_request_error", &error),
+    Err(error) => {
+      return error_response(res, &mut summary, 401, "invalid_request_error", &error);
+    }
   };
 
-  if body
+  summary.stream = body
     .get("stream")
     .and_then(|v| v.as_bool())
-    .unwrap_or(false)
-  {
-    handle_stream(req, res, ctx, body, &access_token).await
+    .unwrap_or(false);
+  if summary.stream {
+    handle_stream(req, res, ctx, body, &access_token, summary).await
   } else {
-    handle_blocking(req, res, ctx, body, &access_token).await
+    handle_blocking(req, res, ctx, body, &access_token, summary).await
   }
 }
 
@@ -43,6 +68,7 @@ async fn handle_blocking(
   ctx: HandlerContext,
   body: serde_json::Value,
   access_token: &str,
+  mut summary: Summary,
 ) -> uhttp::HandlerResult {
   let (alias, lora) = match body["model"]
     .as_str()
@@ -50,12 +76,14 @@ async fn handle_blocking(
     .and_then(split_lora)
   {
     Ok(model) => model,
-    Err(error) => return error_response(res, 400, "invalid_request_error", &error),
+    Err(error) => return error_response(res, &mut summary, 400, "invalid_request_error", &error),
   };
+  summary.model(alias);
+  summary.tier = completion_window(alias);
 
   let request = match to_sail_request(&body, alias) {
     Ok(request) => request,
-    Err(error) => return error_response(res, 400, "invalid_request_error", &error),
+    Err(error) => return error_response(res, &mut summary, 400, "invalid_request_error", &error),
   };
 
   let idempotency_key = uuid::Uuid::new_v4().to_string();
@@ -71,18 +99,21 @@ async fn handle_blocking(
   .await
   {
     Ok(pending) => pending,
-    Err(error) => return error_response(res, 502, "server_error", &error),
+    Err(error) => return error_response(res, &mut summary, 502, "server_error", &error),
   };
 
-  let response = match wait_for_completion(&ctx, access_token, pending).await {
+  let response = match wait_for_completion(&ctx, access_token, pending, &mut summary).await {
     Ok(response) => response,
-    Err(error) => return error_response(res, 502, "server_error", &error),
+    Err(error) => return error_response(res, &mut summary, 502, "server_error", &error),
   };
 
+  summary.response(&response);
   let completion = match to_completion(&response) {
     Ok(completion) => completion,
     Err(error) => return res.status(502).json(json!({ "error": error })),
   };
+  summary.finish(completion.finish_reason);
+  summary.done();
 
   let mut message = serde_json::Map::new();
   message.insert("role".to_string(), json!("assistant"));
@@ -116,6 +147,7 @@ async fn handle_stream(
   ctx: HandlerContext,
   body: serde_json::Value,
   access_token: &str,
+  mut summary: Summary,
 ) -> uhttp::HandlerResult {
   let (alias, lora) = match body["model"]
     .as_str()
@@ -123,12 +155,14 @@ async fn handle_stream(
     .and_then(split_lora)
   {
     Ok(model) => model,
-    Err(error) => return error_response(res, 400, "invalid_request_error", &error),
+    Err(error) => return error_response(res, &mut summary, 400, "invalid_request_error", &error),
   };
+  summary.model(alias);
+  summary.tier = completion_window(alias);
 
   let request = match to_sail_request(&body, alias) {
     Ok(request) => request,
-    Err(error) => return error_response(res, 400, "invalid_request_error", &error),
+    Err(error) => return error_response(res, &mut summary, 400, "invalid_request_error", &error),
   };
 
   let idempotency_key = uuid::Uuid::new_v4().to_string();
@@ -146,8 +180,12 @@ async fn handle_stream(
     )
     .await
     {
-      Ok((created, events)) => forward_stream(res, created, events, include_usage),
-      Err(error) => error_response(res, 502, "server_error", &error),
+      Ok((created, events)) => {
+        summary.headers(events.headers_at());
+        summary.created(&created);
+        forward_stream(res, created, events, include_usage, summary)
+      }
+      Err(error) => error_response(res, &mut summary, 502, "server_error", &error),
     };
   }
 
@@ -163,9 +201,10 @@ async fn handle_stream(
   .await
   {
     Ok(pending) => pending,
-    Err(error) => return error_response(res, 502, "server_error", &error),
+    Err(error) => return error_response(res, &mut summary, 502, "server_error", &error),
   };
 
+  summary.created(&pending);
   let created = pending.created_at;
   let id = pending.id.clone();
   let model = pending.model.clone();
@@ -193,26 +232,34 @@ async fn handle_stream(
       return;
     }
 
-    let job = wait_for_completion(&ctx, &access_token, pending);
-    tokio::pin!(job);
+    let result = {
+      let job = wait_for_completion(&ctx, &access_token, pending, &mut summary);
+      tokio::pin!(job);
 
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
-    heartbeat.tick().await; // first tick is immediate
+      let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+      heartbeat.tick().await; // first tick is immediate
 
-    let result = loop {
-      tokio::select! {
-        result = &mut job => break result,
-        _ = heartbeat.tick() => {
-          if stream.write_all(b": keep-alive\n\n").await.is_err() {
-            return; // client gone; returning drops `job`, cancelling it
+      loop {
+        tokio::select! {
+          result = &mut job => break result,
+          _ = heartbeat.tick() => {
+            if stream.write_all(b": keep-alive\n\n").await.is_err() {
+              return; // client gone; returning drops `job`, cancelling it
+            }
           }
         }
       }
     };
 
     let completion = match result {
-      Ok(response) => to_completion(&response).map(|completion| (response, completion)),
-      Err(error) => Err(json!({ "message": format!("{error:#}"), "type": "server_error" })),
+      Ok(response) => {
+        summary.response(&response);
+        to_completion(&response).map(|completion| (response, completion))
+      }
+      Err(error) => {
+        summary.upstream_error_from(&error);
+        Err(json!({ "message": format!("{error:#}"), "type": "server_error" }))
+      }
     };
 
     let mut frames = Vec::new();
@@ -224,6 +271,7 @@ async fn handle_stream(
             .into_iter()
             .map(|delta| chunk(delta, None)),
         );
+        summary.finish(completion.finish_reason);
         frames.push(chunk(json!({}), Some(completion.finish_reason)));
 
         if include_usage {
@@ -250,6 +298,7 @@ async fn handle_stream(
       }
     }
 
+    summary.done();
     let _ = stream.write_all(b"data: [DONE]\n\n").await;
     let _ = stream.shutdown().await;
   });
@@ -266,6 +315,7 @@ fn forward_stream(
   created: sail::SailResponse,
   mut events: sail::ResponseStream,
   include_usage: bool,
+  mut summary: Summary,
 ) -> uhttp::HandlerResult {
   let (response_body, mut stream) = uhttp::ResponseBody::chunked(64);
 
@@ -297,12 +347,14 @@ fn forward_stream(
       let event = match events.next().await {
         Ok(Some(event)) => event,
         Ok(None) => {
+          summary.upstream_error("stream_ended_early");
           frames.push(
             json!({ "error": { "message": "Sail stream ended early", "type": "server_error" } }),
           );
           break;
         }
         Err(error) => {
+          summary.upstream_error_from(&error);
           frames
             .push(json!({ "error": { "message": format!("{error:#}"), "type": "server_error" } }));
           break;
@@ -311,12 +363,15 @@ fn forward_stream(
 
       match event {
         sail::StreamEvent::OutputTextDelta { delta } => {
+          summary.delta(Delta::Text);
           frames.push(chunk(json!({ "content": delta }), None))
         }
         sail::StreamEvent::RefusalDelta { delta } => {
+          summary.delta(Delta::Text);
           frames.push(chunk(json!({ "refusal": delta }), None))
         }
         sail::StreamEvent::ReasoningDelta { delta } => {
+          summary.delta(Delta::Reasoning);
           frames.push(chunk(json!({ "reasoning_content": delta }), None))
         }
         sail::StreamEvent::OutputItemAdded {
@@ -328,6 +383,7 @@ fn forward_stream(
               arguments,
             },
         } => {
+          summary.delta(Delta::ToolCall);
           frames.push(chunk(
             json!({ "tool_calls": [{
               "index": tool_calls.len(),
@@ -344,6 +400,7 @@ fn forward_stream(
           delta,
         } => {
           if let Some(index) = tool_calls.iter().position(|i| *i == output_index) {
+            summary.delta(Delta::ToolCall);
             frames.push(chunk(
               json!({ "tool_calls": [{ "index": index, "function": { "arguments": delta } }] }),
               None,
@@ -351,15 +408,15 @@ fn forward_stream(
           }
         }
         sail::StreamEvent::Finished { response } => {
+          summary.response(&response);
           match to_completion(&response) {
             Ok(completion) => {
-              frames.push(chunk(
-                json!({}),
-                Some(match completion.finish_reason {
-                  "stop" if !tool_calls.is_empty() => "tool_calls",
-                  reason => reason,
-                }),
-              ));
+              let finish_reason = match completion.finish_reason {
+                "stop" if !tool_calls.is_empty() => "tool_calls",
+                reason => reason,
+              };
+              summary.finish(finish_reason);
+              frames.push(chunk(json!({}), Some(finish_reason)));
               if include_usage {
                 frames.push(json!({
                   "id": created.id,
@@ -380,6 +437,12 @@ fn forward_stream(
           code,
           param,
         } => {
+          summary.upstream_error(
+            code
+              .as_ref()
+              .and_then(|code| code.as_str())
+              .unwrap_or("stream_error"),
+          );
           frames.push(json!({ "error": {
             "message": message,
             "type": "server_error",
@@ -402,6 +465,7 @@ fn forward_stream(
       }
     }
 
+    summary.done();
     let _ = stream.write_all(b"data: [DONE]\n\n").await;
     let _ = stream.shutdown().await;
   });
@@ -415,10 +479,16 @@ fn forward_stream(
 
 fn error_response(
   res: Response,
+  summary: &mut Summary,
   status: u16,
   kind: &str,
   error: &anyhow::Error,
 ) -> uhttp::HandlerResult {
+  if status >= 500 {
+    summary.upstream_error_from(error);
+  } else {
+    summary.proxy_error(kind);
+  }
   res
     .status(status)
     .json(json!({ "error": { "message": format!("{error:#}"), "type": kind } }))
@@ -428,8 +498,10 @@ async fn wait_for_completion(
   ctx: &HandlerContext,
   access_token: &str,
   mut response: sail::SailResponse,
+  summary: &mut Summary,
 ) -> anyhow::Result<sail::SailResponse> {
   while !response.status.is_terminal() {
+    summary.poll(response.status);
     tokio::time::sleep(POLL_INTERVAL).await;
     if let Some(next) =
       sail::get_response(&ctx.client, &ctx.sail_api_base, access_token, &response.id).await?

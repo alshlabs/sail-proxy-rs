@@ -25,6 +25,10 @@ sail-proxy-rs serve
 |---|---|---|
 | `SAIL_API_BASE` | `https://api.sailresearch.com/v1` | Sail API endpoint. |
 | `SAIL_PROXY_ADDRESS` | `0.0.0.0:9090` | Address the proxy listens on. |
+| `SAIL_PROXY_GAP_THRESHOLD` | `5` | Seconds between streamed deltas counted as a stall in the request summary. |
+| `RUST_LOG` | `info` | Log filter. `RUST_LOG=summary=off` hides the request summaries. |
+
+Each request logs one `key=value` summary line when it ends: IDs, model and tier, request size, timings in seconds since arrival (`upstream_headers`, `created`, `first_reasoning`, `first_text`, `first_tool_call`, `total`), Sail token usage, `gen_tps`, stream gaps, background `polls`, `finish` and `outcome` (`ok`, `upstream_error`, `proxy_error`, `client_disconnect`). Prompts, outputs and keys are never logged.
 
 The proxy forwards each client's `Authorization: Bearer <token>` header to Sail, so clients authenticate with their own Sail API key. Requests without a bearer token are rejected with `401`.
 
