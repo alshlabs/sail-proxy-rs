@@ -213,6 +213,7 @@ pub enum OutputItem {
   FunctionCall {
     call_id: String,
     name: String,
+    #[serde(default)]
     arguments: String,
   },
   Reasoning {

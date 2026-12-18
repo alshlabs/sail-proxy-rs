@@ -353,7 +353,13 @@ fn forward_stream(
         sail::StreamEvent::Finished { response } => {
           match to_completion(&response) {
             Ok(completion) => {
-              frames.push(chunk(json!({}), Some(completion.finish_reason)));
+              frames.push(chunk(
+                json!({}),
+                Some(match completion.finish_reason {
+                  "stop" if !tool_calls.is_empty() => "tool_calls",
+                  reason => reason,
+                }),
+              ));
               if include_usage {
                 frames.push(json!({
                   "id": created.id,
