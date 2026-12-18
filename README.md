@@ -56,5 +56,5 @@ Point any OpenAI-compatible client at `http://localhost:9090/v1`. For example, i
 
 ## Limitations
 
-- The response arrives in one go once the job finishes; keep-alives are sent while waiting.
+- `balanced` and `flex` responses arrive in one go once the job finishes; keep-alives are sent while waiting. `asap` responses stream token by token.
 - `response_format: json_object` and non-function tools are not supported by Sail.

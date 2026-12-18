@@ -132,12 +132,31 @@ async fn handle_stream(
   };
 
   let idempotency_key = uuid::Uuid::new_v4().to_string();
+  let include_usage = body["stream_options"]["include_usage"].as_bool() == Some(true);
+  let window = completion_window(alias);
+  if window == Some(sail::CompletionWindow::Asap) {
+    return match sail::create_streaming_response(
+      &ctx.client,
+      &ctx.sail_api_base,
+      access_token,
+      &idempotency_key,
+      window,
+      lora,
+      &request,
+    )
+    .await
+    {
+      Ok((created, events)) => forward_stream(res, created, events, include_usage),
+      Err(error) => error_response(res, 502, "server_error", &error),
+    };
+  }
+
   let pending = match sail::create_background_response(
     &ctx.client,
     &ctx.sail_api_base,
     access_token,
     &idempotency_key,
-    completion_window(alias),
+    window,
     lora,
     &request,
   )
@@ -151,7 +170,6 @@ async fn handle_stream(
   let id = pending.id.clone();
   let model = pending.model.clone();
   let access_token = access_token.to_string();
-  let include_usage = body["stream_options"]["include_usage"].as_bool() == Some(true);
   let (response_body, mut stream) = uhttp::ResponseBody::chunked(64);
 
   tokio::spawn(async move {
@@ -220,6 +238,152 @@ async fn handle_stream(
         }
       }
       Err(error) => frames.push(json!({ "error": error })),
+    }
+
+    for frame in frames {
+      if stream
+        .write_all(format!("data: {frame}\n\n").as_bytes())
+        .await
+        .is_err()
+      {
+        return;
+      }
+    }
+
+    let _ = stream.write_all(b"data: [DONE]\n\n").await;
+    let _ = stream.shutdown().await;
+  });
+
+  res
+    .header(uhttp::headers::CONTENT_TYPE, "text/event-stream")
+    .header(uhttp::headers::CACHE_CONTROL, "no-cache")
+    .header("x-accel-buffering", "no")
+    .body(response_body)
+}
+
+fn forward_stream(
+  res: Response,
+  created: sail::SailResponse,
+  mut events: sail::ResponseStream,
+  include_usage: bool,
+) -> uhttp::HandlerResult {
+  let (response_body, mut stream) = uhttp::ResponseBody::chunked(64);
+
+  tokio::spawn(async move {
+    let chunk = |delta: serde_json::Value, finish_reason: Option<&str>| {
+      json!({
+        "id": created.id,
+        "object": "chat.completion.chunk",
+        "created": created.created_at,
+        "model": created.model,
+        "choices": [{ "index": 0, "delta": delta, "finish_reason": finish_reason }]
+      })
+    };
+
+    let mut frames = vec![chunk(json!({ "role": "assistant", "content": "" }), None)];
+    // Chat tool call indexes are positions in this list of Sail output indexes.
+    let mut tool_calls = Vec::new();
+    loop {
+      for frame in frames.drain(..) {
+        if stream
+          .write_all(format!("data: {frame}\n\n").as_bytes())
+          .await
+          .is_err()
+        {
+          return;
+        }
+      }
+
+      let event = match events.next().await {
+        Ok(Some(event)) => event,
+        Ok(None) => {
+          frames.push(
+            json!({ "error": { "message": "Sail stream ended early", "type": "server_error" } }),
+          );
+          break;
+        }
+        Err(error) => {
+          frames
+            .push(json!({ "error": { "message": format!("{error:#}"), "type": "server_error" } }));
+          break;
+        }
+      };
+
+      match event {
+        sail::StreamEvent::OutputTextDelta { delta } => {
+          frames.push(chunk(json!({ "content": delta }), None))
+        }
+        sail::StreamEvent::RefusalDelta { delta } => {
+          frames.push(chunk(json!({ "refusal": delta }), None))
+        }
+        sail::StreamEvent::ReasoningDelta { delta } => {
+          frames.push(chunk(json!({ "reasoning_content": delta }), None))
+        }
+        sail::StreamEvent::OutputItemAdded {
+          output_index,
+          item:
+            sail::OutputItem::FunctionCall {
+              call_id,
+              name,
+              arguments,
+            },
+        } => {
+          frames.push(chunk(
+            json!({ "tool_calls": [{
+              "index": tool_calls.len(),
+              "id": call_id,
+              "type": "function",
+              "function": { "name": name, "arguments": arguments },
+            }] }),
+            None,
+          ));
+          tool_calls.push(output_index);
+        }
+        sail::StreamEvent::FunctionCallArgumentsDelta {
+          output_index,
+          delta,
+        } => {
+          if let Some(index) = tool_calls.iter().position(|i| *i == output_index) {
+            frames.push(chunk(
+              json!({ "tool_calls": [{ "index": index, "function": { "arguments": delta } }] }),
+              None,
+            ));
+          }
+        }
+        sail::StreamEvent::Finished { response } => {
+          match to_completion(&response) {
+            Ok(completion) => {
+              frames.push(chunk(json!({}), Some(completion.finish_reason)));
+              if include_usage {
+                frames.push(json!({
+                  "id": created.id,
+                  "object": "chat.completion.chunk",
+                  "created": created.created_at,
+                  "model": created.model,
+                  "choices": [],
+                  "usage": to_chat_usage(&response.usage.unwrap_or_default()),
+                }));
+              }
+            }
+            Err(error) => frames.push(json!({ "error": error })),
+          }
+          break;
+        }
+        sail::StreamEvent::Error {
+          message,
+          code,
+          param,
+        } => {
+          frames.push(json!({ "error": {
+            "message": message,
+            "type": "server_error",
+            "param": param,
+            "code": code,
+          } }));
+          break;
+        }
+        _ => {}
+      }
     }
 
     for frame in frames {

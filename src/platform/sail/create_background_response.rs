@@ -321,6 +321,8 @@ struct BackgroundRequest<'a> {
   service_tier: Option<CompletionWindow>,
   #[serde(skip_serializing_if = "Option::is_none")]
   metadata: Option<Metadata<'a>>,
+  #[serde(skip_serializing_if = "std::ops::Not::not")]
+  stream: bool,
 }
 
 #[derive(Serialize)]
@@ -337,6 +339,70 @@ pub async fn create_background_response(
   lora: Option<&str>,
   request: &CreateResponseRequest,
 ) -> anyhow::Result<SailResponse> {
+  let res = send(
+    client,
+    base_url,
+    api_key,
+    idempotency_key,
+    completion_window,
+    lora,
+    request,
+    false,
+  )
+  .await?;
+  Ok(res.json::<SailResponse>().await?)
+}
+
+/// Returns the response from Sail's `response.created` event and the stream of the events after it.
+pub async fn create_streaming_response(
+  client: &reqwest::Client,
+  base_url: &str,
+  api_key: &str,
+  idempotency_key: &str,
+  completion_window: Option<CompletionWindow>,
+  lora: Option<&str>,
+  request: &CreateResponseRequest,
+) -> anyhow::Result<(SailResponse, ResponseStream)> {
+  let res = send(
+    client,
+    base_url,
+    api_key,
+    idempotency_key,
+    completion_window,
+    lora,
+    request,
+    true,
+  )
+  .await?;
+
+  let mut events = ResponseStream {
+    res,
+    buffer: Vec::new(),
+    data: String::new(),
+  };
+  loop {
+    match events.next().await? {
+      Some(StreamEvent::Created { response }) => return Ok((response, events)),
+      Some(StreamEvent::Error { message, .. }) => {
+        anyhow::bail!("Stream failed: {}", message.unwrap_or_default())
+      }
+      Some(_) => {}
+      None => anyhow::bail!("Stream ended before response.created"),
+    }
+  }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send(
+  client: &reqwest::Client,
+  base_url: &str,
+  api_key: &str,
+  idempotency_key: &str,
+  completion_window: Option<CompletionWindow>,
+  lora: Option<&str>,
+  request: &CreateResponseRequest,
+  stream: bool,
+) -> anyhow::Result<reqwest::Response> {
   let res = client
     .post(format!("{base_url}/responses"))
     .bearer_auth(api_key)
@@ -349,6 +415,7 @@ pub async fn create_background_response(
       ),
       service_tier: completion_window,
       metadata: lora.map(|lora| Metadata { lora }),
+      stream,
     })
     .send()
     .await?;
@@ -360,7 +427,73 @@ pub async fn create_background_response(
     anyhow::bail!("Create failed: HTTP {status} {text}");
   }
 
-  Ok(res.json::<SailResponse>().await?)
+  Ok(res)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type")]
+pub enum StreamEvent {
+  #[serde(rename = "response.created")]
+  Created { response: SailResponse },
+  #[serde(rename = "response.output_text.delta")]
+  OutputTextDelta { delta: String },
+  #[serde(rename = "response.refusal.delta")]
+  RefusalDelta { delta: String },
+  #[serde(
+    rename = "response.reasoning_summary_text.delta",
+    alias = "response.reasoning_text.delta"
+  )]
+  ReasoningDelta { delta: String },
+  #[serde(rename = "response.output_item.added")]
+  OutputItemAdded { output_index: u64, item: OutputItem },
+  #[serde(rename = "response.function_call_arguments.delta")]
+  FunctionCallArgumentsDelta { output_index: u64, delta: String },
+  #[serde(
+    rename = "response.completed",
+    alias = "response.incomplete",
+    alias = "response.failed"
+  )]
+  Finished { response: SailResponse },
+  #[serde(rename = "error")]
+  Error {
+    message: Option<String>,
+    code: Option<serde_json::Value>,
+    param: Option<String>,
+  },
+  #[serde(other)]
+  Unknown,
+}
+
+pub struct ResponseStream {
+  res: reqwest::Response,
+  buffer: Vec<u8>,
+  data: String,
+}
+
+impl ResponseStream {
+  pub async fn next(&mut self) -> anyhow::Result<Option<StreamEvent>> {
+    loop {
+      let Some(end) = self.buffer.iter().position(|byte| *byte == b'\n') else {
+        match self.res.chunk().await? {
+          Some(chunk) => self.buffer.extend_from_slice(&chunk),
+          None => return Ok(None),
+        }
+        continue;
+      };
+
+      let line = self.buffer.drain(..=end).collect::<Vec<_>>();
+      let line = std::str::from_utf8(&line)?.trim_end();
+      if let Some(data) = line.strip_prefix("data:") {
+        self.data.push_str(data.trim_start());
+      } else if line.is_empty() && !self.data.is_empty() {
+        let data = std::mem::take(&mut self.data);
+        if data == "[DONE]" {
+          return Ok(None);
+        }
+        return Ok(Some(serde_json::from_str(&data)?));
+      }
+    }
+  }
 }
 
 pub async fn get_response(
