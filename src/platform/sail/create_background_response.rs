@@ -354,7 +354,7 @@ pub async fn create_background_response(
   Ok(res.json::<SailResponse>().await?)
 }
 
-/// Returns the response from Sail's `response.created` event and the stream of the events after it.
+/// Returns Sail's event stream as soon as the response headers arrive.
 pub async fn create_streaming_response(
   client: &reqwest::Client,
   base_url: &str,
@@ -363,7 +363,7 @@ pub async fn create_streaming_response(
   completion_window: Option<CompletionWindow>,
   lora: Option<&str>,
   request: &CreateResponseRequest,
-) -> anyhow::Result<(SailResponse, ResponseStream)> {
+) -> anyhow::Result<ResponseStream> {
   let res = send(
     client,
     base_url,
@@ -375,22 +375,11 @@ pub async fn create_streaming_response(
     true,
   )
   .await?;
-
-  let mut events = ResponseStream {
+  Ok(ResponseStream {
     res,
     buffer: Vec::new(),
     data: String::new(),
-  };
-  loop {
-    match events.next().await? {
-      Some(StreamEvent::Created { response }) => return Ok((response, events)),
-      Some(StreamEvent::Error { message, .. }) => {
-        anyhow::bail!("Stream failed: {}", message.unwrap_or_default())
-      }
-      Some(_) => {}
-      None => anyhow::bail!("Stream ended before response.created"),
-    }
-  }
+  })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -425,7 +414,13 @@ async fn send(
   let status = res.status();
   if !status.is_success() {
     let text = res.text().await.unwrap_or_default();
-    anyhow::bail!("Create failed: HTTP {status} {text}");
+    return Err(
+      HttpError {
+        status: status.as_u16(),
+        message: format!("Create failed: HTTP {status} {text}"),
+      }
+      .into(),
+    );
   }
 
   Ok(res)
@@ -464,6 +459,24 @@ pub enum StreamEvent {
   #[serde(other)]
   Unknown,
 }
+
+/// A non-success HTTP status from Sail; `message` includes the response body.
+#[derive(Debug)]
+pub struct HttpError {
+  pub status: u16,
+  message: String,
+}
+
+impl std::fmt::Display for HttpError {
+  fn fmt(
+    &self,
+    f: &mut std::fmt::Formatter<'_>,
+  ) -> std::fmt::Result {
+    f.write_str(&self.message)
+  }
+}
+
+impl std::error::Error for HttpError {}
 
 pub struct ResponseStream {
   res: reqwest::Response,
@@ -521,7 +534,13 @@ pub async fn get_response(
   }
   if !status.is_success() {
     let text = res.text().await.unwrap_or_default();
-    anyhow::bail!("Retrieve failed: HTTP {} {text}", status.as_u16());
+    return Err(
+      HttpError {
+        status: status.as_u16(),
+        message: format!("Retrieve failed: HTTP {} {text}", status.as_u16()),
+      }
+      .into(),
+    );
   }
 
   Ok(Some(res.json::<SailResponse>().await?))
