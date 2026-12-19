@@ -35,10 +35,12 @@ pub struct Summary {
   polls: Option<u64>,
   queued: Option<Duration>,
   in_progress: Option<Duration>,
+  completed: Option<Duration>,
   finish: Option<&'static str>,
   done: bool,
   failure: Option<(&'static str, String)>,
-  status: Option<u16>,
+  pub status: Option<u16>,
+  upstream_status: Option<u16>,
 }
 
 impl Summary {
@@ -68,10 +70,12 @@ impl Summary {
       polls: None,
       queued: None,
       in_progress: None,
+      completed: None,
       finish: None,
       done: false,
       failure: None,
       status: None,
+      upstream_status: None,
     }
   }
 
@@ -82,11 +86,8 @@ impl Summary {
     self.model = token(alias);
   }
 
-  pub fn headers(
-    &mut self,
-    at: std::time::Instant,
-  ) {
-    self.upstream_headers = Some(Instant::from_std(at).saturating_duration_since(self.start));
+  pub fn headers(&mut self) {
+    self.upstream_headers.get_or_insert(self.start.elapsed());
   }
 
   pub fn created(
@@ -138,6 +139,7 @@ impl Summary {
     response: &sail::SailResponse,
   ) {
     self.sail_id.get_or_insert_with(|| response.id.clone());
+    self.completed.get_or_insert(self.start.elapsed());
     self.usage = response.usage.clone();
     let fallback = match response.status {
       sail::ResponseStatus::Failed => "failed",
@@ -152,10 +154,7 @@ impl Summary {
         None => None,
       })
       .or_else(|| error.and_then(|error| error.kind.as_deref().and_then(token)));
-    self.failure = Some((
-      "upstream_error",
-      class.unwrap_or_else(|| fallback.to_string()),
-    ));
+    self.upstream_error(class.as_deref().unwrap_or(fallback));
   }
 
   pub fn finish(
@@ -170,28 +169,52 @@ impl Summary {
     self.done = true;
   }
 
+  pub fn client_error(
+    &mut self,
+    error: &str,
+  ) {
+    self.fail("client_error", error);
+  }
+
   pub fn proxy_error(
     &mut self,
     error: &str,
   ) {
-    self.failure = Some(("proxy_error", error.to_string()));
+    self.fail("proxy_error", error);
   }
 
   pub fn upstream_error(
     &mut self,
     error: &str,
   ) {
-    self.failure = Some(("upstream_error", error.to_string()));
+    self.fail("upstream_error", error);
+  }
+
+  /// Keeps the first failure, which is the most specific.
+  fn fail(
+    &mut self,
+    outcome: &'static str,
+    error: &str,
+  ) {
+    self.failure.get_or_insert_with(|| {
+      (
+        outcome,
+        token(error).unwrap_or_else(|| "invalid".to_string()),
+      )
+    });
   }
 
   pub fn upstream_error_from(
     &mut self,
     error: &anyhow::Error,
   ) {
-    self.status = error
+    if self.failure.is_some() {
+      return;
+    }
+    self.upstream_status = error
       .downcast_ref::<sail::HttpError>()
       .map(|error| error.status);
-    let class = if self.status.is_some() {
+    let class = if self.upstream_status.is_some() {
       "http_status"
     } else if error.downcast_ref::<reqwest::Error>().is_some() {
       "transport"
@@ -203,15 +226,12 @@ impl Summary {
     self.upstream_error(class);
   }
 
-  fn gen_tps(
-    &self,
-    total: Duration,
-  ) -> Option<f64> {
+  fn gen_tps(&self) -> Option<f64> {
     let first = [self.first_reasoning, self.first_text, self.first_tool_call]
       .into_iter()
       .flatten()
       .min()?;
-    let window = total.checked_sub(first)?.as_secs_f64();
+    let window = self.completed?.checked_sub(first)?.as_secs_f64();
     let out_tok = self.usage.as_ref()?.output_tokens;
     (window > 0.0).then(|| out_tok as f64 / window)
   }
@@ -245,6 +265,7 @@ impl fmt::Display for Summary {
     field(f, "first_reasoning", self.first_reasoning.map(Secs))?;
     field(f, "first_text", self.first_text.map(Secs))?;
     field(f, "first_tool_call", self.first_tool_call.map(Secs))?;
+    field(f, "completed", self.completed.map(Secs))?;
     write!(f, " total={}", Secs(total))?;
     if let Some(usage) = &self.usage {
       write!(
@@ -256,7 +277,7 @@ impl fmt::Display for Summary {
         usage.output_tokens_details.reasoning_tokens
       )?;
     }
-    if let Some(tps) = self.gen_tps(total) {
+    if let Some(tps) = self.gen_tps() {
       write!(f, " gen_tps={tps:.1}")?;
     }
     field(f, "max_gap", self.max_gap.map(Secs))?;
@@ -269,10 +290,18 @@ impl fmt::Display for Summary {
     field(f, "finish", self.finish)?;
     write!(f, " outcome={outcome}")?;
     field(f, "status", self.status)?;
+    field(f, "upstream_status", self.upstream_status)?;
     field(f, "error", self.failure.as_ref().map(|(_, error)| error))?;
     if outcome == "client_disconnect" {
-      // Disconnecting drops the upstream stream or poll loop; a Sail background response keeps running.
-      write!(f, " upstream_cancelled=true")?;
+      // Neither is a confirmed cancel: Sail may keep generating after a dropped stream, and does after an abandoned background poll.
+      let upstream = match self.tier {
+        Some(sail::CompletionWindow::Asap) => "dropped_stream",
+        Some(sail::CompletionWindow::Balanced | sail::CompletionWindow::Flex) => {
+          "abandoned_background"
+        }
+        None => "dropped_request",
+      };
+      write!(f, " upstream={upstream}")?;
     }
     Ok(())
   }
@@ -375,8 +404,10 @@ mod tests {
     summary.delta(Delta::Text);
     advance(Duration::from_secs(4)).await;
     summary.response(&completed(200));
+    advance(Duration::from_secs(3)).await;
 
     let line = summary.to_string();
+    assert!(line.contains(" completed=5.00 total=8.00 "), "{line}");
     assert!(
       line.contains(" in_tok=10 cached_tok=4 out_tok=200 reasoning_tok=3 gen_tps=50.0 "),
       "{line}"
@@ -399,13 +430,27 @@ mod tests {
 
   #[tokio::test(start_paused = true)]
   async fn outcome_defaults_to_client_disconnect() {
-    let summary = Summary::new(Some("has space"), Duration::from_secs(5));
+    let mut summary = Summary::new(Some("has space"), Duration::from_secs(5));
+    summary.tier = Some(sail::CompletionWindow::Flex);
     let line = summary.to_string();
     assert!(
-      line.ends_with(" outcome=client_disconnect upstream_cancelled=true"),
+      line.ends_with(" outcome=client_disconnect upstream=abandoned_background"),
       "{line}"
     );
     assert!(!line.contains("client_req"), "{line}");
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn failure_values_cannot_break_the_line() {
+    let mut summary = Summary::new(None, Duration::from_secs(5));
+    summary.upstream_error("bad code\nx=1");
+    summary.proxy_error("later");
+    assert!(
+      summary
+        .to_string()
+        .ends_with(" outcome=upstream_error error=invalid"),
+      "{summary}"
+    );
   }
 
   #[tokio::test(start_paused = true)]

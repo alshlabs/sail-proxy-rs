@@ -40,10 +40,18 @@ pub async fn v1_chat_completions_post(
   let body = match serde_json::from_slice::<serde_json::Value>(&bytes) {
     Ok(body) => body,
     Err(error) => {
-      summary.proxy_error("invalid_json");
-      return Err(error.into());
+      return error_response(
+        res,
+        &mut summary,
+        400,
+        "invalid_request_error",
+        &error.into(),
+      );
     }
   };
+  if let Some(model) = body["model"].as_str() {
+    summary.model(model);
+  }
   let access_token = match access_token(&req) {
     Ok(token) => token,
     Err(error) => {
@@ -101,6 +109,7 @@ async fn handle_blocking(
     Ok(pending) => pending,
     Err(error) => return error_response(res, &mut summary, 502, "server_error", &error),
   };
+  summary.headers();
 
   let response = match wait_for_completion(&ctx, access_token, pending, &mut summary).await {
     Ok(response) => response,
@@ -110,9 +119,13 @@ async fn handle_blocking(
   summary.response(&response);
   let completion = match to_completion(&response) {
     Ok(completion) => completion,
-    Err(error) => return res.status(502).json(json!({ "error": error })),
+    Err(error) => {
+      summary.status = Some(502);
+      return res.status(502).json(json!({ "error": error }));
+    }
   };
   summary.finish(completion.finish_reason);
+  summary.status = Some(200);
   summary.done();
 
   let mut message = serde_json::Map::new();
@@ -169,7 +182,7 @@ async fn handle_stream(
   let include_usage = body["stream_options"]["include_usage"].as_bool() == Some(true);
   let window = completion_window(alias);
   if window == Some(sail::CompletionWindow::Asap) {
-    return match sail::create_streaming_response(
+    let mut events = match sail::create_streaming_response(
       &ctx.client,
       &ctx.sail_api_base,
       access_token,
@@ -180,8 +193,12 @@ async fn handle_stream(
     )
     .await
     {
-      Ok((created, events)) => {
-        summary.headers(events.headers_at());
+      Ok(events) => events,
+      Err(error) => return error_response(res, &mut summary, 502, "server_error", &error),
+    };
+    summary.headers();
+    return match next_created(&mut events, &mut summary).await {
+      Ok(created) => {
         summary.created(&created);
         forward_stream(res, created, events, include_usage, summary)
       }
@@ -204,7 +221,9 @@ async fn handle_stream(
     Err(error) => return error_response(res, &mut summary, 502, "server_error", &error),
   };
 
+  summary.headers();
   summary.created(&pending);
+  summary.status = Some(200);
   let created = pending.created_at;
   let id = pending.id.clone();
   let model = pending.model.clone();
@@ -318,6 +337,7 @@ fn forward_stream(
   mut summary: Summary,
 ) -> uhttp::HandlerResult {
   let (response_body, mut stream) = uhttp::ResponseBody::chunked(64);
+  summary.status = Some(200);
 
   tokio::spawn(async move {
     let chunk = |delta: serde_json::Value, finish_reason: Option<&str>| {
@@ -437,12 +457,7 @@ fn forward_stream(
           code,
           param,
         } => {
-          summary.upstream_error(
-            code
-              .as_ref()
-              .and_then(|code| code.as_str())
-              .unwrap_or("stream_error"),
-          );
+          summary.upstream_error(stream_error_code(&code));
           frames.push(json!({ "error": {
             "message": message,
             "type": "server_error",
@@ -484,14 +499,46 @@ fn error_response(
   kind: &str,
   error: &anyhow::Error,
 ) -> uhttp::HandlerResult {
+  summary.status = Some(status);
   if status >= 500 {
     summary.upstream_error_from(error);
   } else {
-    summary.proxy_error(kind);
+    summary.client_error(kind);
   }
   res
     .status(status)
     .json(json!({ "error": { "message": format!("{error:#}"), "type": kind } }))
+}
+
+async fn next_created(
+  events: &mut sail::ResponseStream,
+  summary: &mut Summary,
+) -> anyhow::Result<sail::SailResponse> {
+  loop {
+    match events.next().await? {
+      Some(sail::StreamEvent::Created { response }) => return Ok(response),
+      Some(sail::StreamEvent::Finished { response }) => {
+        summary.response(&response);
+        anyhow::bail!(
+          "Sail response {:?} before response.created",
+          response.status
+        )
+      }
+      Some(sail::StreamEvent::Error { message, code, .. }) => {
+        summary.upstream_error(stream_error_code(&code));
+        anyhow::bail!("Stream failed: {}", message.unwrap_or_default())
+      }
+      Some(_) => {}
+      None => anyhow::bail!("Stream ended before response.created"),
+    }
+  }
+}
+
+fn stream_error_code(code: &Option<Value>) -> &str {
+  code
+    .as_ref()
+    .and_then(Value::as_str)
+    .unwrap_or("stream_error")
 }
 
 async fn wait_for_completion(
@@ -827,4 +874,212 @@ fn to_chat_usage(usage: &sail::Usage) -> Value {
     "prompt_tokens_details": { "cached_tokens": usage.input_tokens_details.cached_tokens },
     "completion_tokens_details": { "reasoning_tokens": usage.output_tokens_details.reasoning_tokens },
   })
+}
+
+#[cfg(test)]
+mod tests {
+  use std::sync::Arc;
+  use std::sync::Mutex;
+  use std::sync::atomic::AtomicUsize;
+  use std::sync::atomic::Ordering;
+  use std::time::Duration;
+
+  use serde_json::json;
+  use tokio::io::AsyncReadExt;
+  use tokio::io::AsyncWriteExt;
+  use tokio::net::TcpListener;
+  use uhttp::Request;
+  use uhttp::Response;
+
+  use super::super::HandlerContext;
+  use super::v1_chat_completions_post;
+
+  #[derive(Clone, Default)]
+  struct Logs(Arc<Mutex<Vec<u8>>>);
+
+  impl std::io::Write for Logs {
+    fn write(
+      &mut self,
+      buf: &[u8],
+    ) -> std::io::Result<usize> {
+      self.0.lock().unwrap().extend_from_slice(buf);
+      Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+      Ok(())
+    }
+  }
+
+  // Streams deltas until the proxy drops the connection.
+  async fn fake_sail() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+      let (mut socket, _) = listener.accept().await.unwrap();
+      let mut request = Vec::new();
+      while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+        let mut buf = [0; 4096];
+        let n = socket.read(&mut buf).await.unwrap();
+        request.extend_from_slice(&buf[..n]);
+      }
+      let created = json!({ "type": "response.created", "response": {
+        "id": "resp_t", "created_at": 0, "status": "in_progress", "model": "m"
+      } });
+      let head = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: {created}\n\n"
+      );
+      socket.write_all(head.as_bytes()).await.unwrap();
+      let delta = json!({ "type": "response.output_text.delta", "delta": "hi" });
+      while socket
+        .write_all(format!("data: {delta}\n\n").as_bytes())
+        .await
+        .is_ok()
+      {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+      }
+    });
+    format!("http://{addr}")
+  }
+
+  fn queued() -> serde_json::Value {
+    json!({ "id": "resp_f", "created_at": 0, "status": "queued", "model": "m" })
+  }
+
+  // Answers the create and every poll with `queued`, counting polls.
+  async fn fake_background_sail(polls: Arc<AtomicUsize>) -> (String, uhttp::ServerHandle) {
+    let mut app = uhttp::Router::<Arc<AtomicUsize>>::new(polls);
+    app.post(
+      "/responses",
+      async |_req: Request, res: Response, _polls: Arc<AtomicUsize>| res.status(202).json(queued()),
+    );
+    app.get(
+      "/responses/:id",
+      async |_req: Request, res: Response, polls: Arc<AtomicUsize>| {
+        polls.fetch_add(1, Ordering::SeqCst);
+        res.json(queued())
+      },
+    );
+    let server = uhttp::Server::builder()
+      .handler(app.handler())
+      .bind("127.0.0.1:0")
+      .await
+      .unwrap()
+      .spawn();
+    (format!("http://{}", server.local_addr()), server)
+  }
+
+  fn capture_logs() -> (Logs, tracing::subscriber::DefaultGuard) {
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let guard = tracing::subscriber::set_default(
+      tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish(),
+    );
+    (logs, guard)
+  }
+
+  async fn proxy(sail_api_base: String) -> uhttp::ServerHandle {
+    let ctx = HandlerContext {
+      sail_api_base,
+      client: reqwest::Client::new(),
+      gap_threshold: Duration::from_secs(5),
+    };
+    let mut app = uhttp::Router::<HandlerContext>::new(ctx);
+    app.post("/v1/chat/completions", v1_chat_completions_post);
+    uhttp::Server::builder()
+      .handler(app.handler())
+      .bind("127.0.0.1:0")
+      .await
+      .unwrap()
+      .spawn()
+  }
+
+  async fn post_stream(
+    server: &uhttp::ServerHandle,
+    model: &str,
+  ) -> reqwest::Response {
+    reqwest::Client::new()
+      .post(format!(
+        "http://{}/v1/chat/completions",
+        server.local_addr()
+      ))
+      .bearer_auth("k")
+      .json(&json!({
+        "model": model,
+        "stream": true,
+        "messages": [{ "role": "user", "content": "x" }]
+      }))
+      .send()
+      .await
+      .unwrap()
+  }
+
+  async fn summary_line(logs: &Logs) -> String {
+    tokio::time::timeout(Duration::from_secs(60), async {
+      loop {
+        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        if let Some(line) = text.lines().find(|line| line.contains(" outcome=")) {
+          return line.to_string();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+      }
+    })
+    .await
+    .unwrap()
+  }
+
+  #[tokio::test]
+  async fn client_disconnect_mid_stream_is_logged() {
+    let (logs, _guard) = capture_logs();
+    let server = proxy(fake_sail().await).await;
+
+    let mut res = post_stream(&server, "deepseek-flash").await;
+    while !String::from_utf8_lossy(&res.chunk().await.unwrap().unwrap()).contains("\"hi\"") {}
+    drop(res);
+
+    let line = summary_line(&logs).await;
+    assert!(line.contains(" sail_id=resp_t "), "{line}");
+    assert!(line.contains(" upstream_headers="), "{line}");
+    assert!(line.contains(" first_text="), "{line}");
+    assert!(
+      line.ends_with(" outcome=client_disconnect status=200 upstream=dropped_stream"),
+      "{line}"
+    );
+    server.shutdown();
+  }
+
+  // Paused time auto-advances through the 2 s polls and 15 s heartbeats.
+  #[tokio::test(start_paused = true)]
+  async fn client_disconnect_from_flex_abandons_background_response() {
+    let (logs, _guard) = capture_logs();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let (sail_api_base, sail) = fake_background_sail(polls.clone()).await;
+    let server = proxy(sail_api_base).await;
+
+    let mut res = post_stream(&server, "deepseek-flash-flex").await;
+    res.chunk().await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    drop(res);
+
+    let line = summary_line(&logs).await;
+    assert!(line.contains(" sail_id=resp_f "), "{line}");
+    assert!(line.contains(" tier=flex "), "{line}");
+    assert!(line.contains(" upstream_headers="), "{line}");
+    assert!(line.contains(" queued="), "{line}");
+    assert!(!line.contains(" completed="), "{line}");
+    assert!(
+      line.ends_with(" outcome=client_disconnect status=200 upstream=abandoned_background"),
+      "{line}"
+    );
+
+    let after_disconnect = polls.load(Ordering::SeqCst);
+    assert!(after_disconnect > 0);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(polls.load(Ordering::SeqCst), after_disconnect);
+    server.shutdown();
+    sail.shutdown();
+  }
 }

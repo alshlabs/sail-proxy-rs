@@ -26,13 +26,19 @@ pub struct ServeCommand {
 }
 
 pub async fn main(cmd: ServeCommand) -> anyhow::Result<()> {
-  tracing_subscriber::fmt()
+  let logs = tracing_subscriber::fmt()
     .with_env_filter(
       tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
     )
     .with_target(false)
-    .init();
+    .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()));
+  // journald sets JOURNAL_STREAM and timestamps each line itself.
+  if std::env::var_os("JOURNAL_STREAM").is_some() {
+    logs.without_time().init();
+  } else {
+    logs.init();
+  }
   notify_update_available().await;
 
   let ctx = HandlerContext {
@@ -41,7 +47,7 @@ pub async fn main(cmd: ServeCommand) -> anyhow::Result<()> {
     gap_threshold: std::time::Duration::from_secs(cmd.gap_threshold),
   };
 
-  let mut app = Router::<HandlerContext>::new(ctx).with(uhttp::middleware::logger_default);
+  let mut app = Router::<HandlerContext>::new(ctx);
 
   app.any(
     "/health",

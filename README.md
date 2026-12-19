@@ -28,7 +28,7 @@ sail-proxy-rs serve
 | `SAIL_PROXY_GAP_THRESHOLD` | `5` | Seconds between streamed deltas counted as a stall in the request summary. |
 | `RUST_LOG` | `info` | Log filter. `RUST_LOG=summary=off` hides the request summaries. |
 
-Each request logs one `key=value` summary line when it ends: IDs, model and tier, request size, timings in seconds since arrival (`upstream_headers`, `created`, `first_reasoning`, `first_text`, `first_tool_call`, `total`), Sail token usage, `gen_tps`, stream gaps, background `polls`, `finish` and `outcome` (`ok`, `upstream_error`, `proxy_error`, `client_disconnect`). Prompts, outputs and keys are never logged.
+Each request logs one `key=value` summary line when it ends: IDs, model and tier, request size, timings in seconds since arrival (`upstream_headers`, `created`, `first_reasoning`, `first_text`, `first_tool_call`, `completed` when Sail finished, `total`), Sail token usage, `gen_tps` (first token to `completed`), stream gaps, background `polls`, `finish`, `outcome` (`ok`, `client_error`, `upstream_error`, `proxy_error`, `client_disconnect`), the proxy's HTTP `status` and Sail's `upstream_status`. On a disconnect, `upstream` says what was left at Sail: `dropped_stream` (ASAP; Sail may still finish) or `abandoned_background` (Flex/Balanced; Sail keeps generating). Prompts, outputs and keys are never logged.
 
 The proxy forwards each client's `Authorization: Bearer <token>` header to Sail, so clients authenticate with their own Sail API key. Requests without a bearer token are rejected with `401`.
 
