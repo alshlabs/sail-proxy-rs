@@ -176,13 +176,6 @@ impl Summary {
     self.fail("client_error", error);
   }
 
-  pub fn proxy_error(
-    &mut self,
-    error: &str,
-  ) {
-    self.fail("proxy_error", error);
-  }
-
   pub fn upstream_error(
     &mut self,
     error: &str,
@@ -444,7 +437,7 @@ mod tests {
   async fn failure_values_cannot_break_the_line() {
     let mut summary = Summary::new(None, Duration::from_secs(5));
     summary.upstream_error("bad code\nx=1");
-    summary.proxy_error("later");
+    summary.client_error("later");
     assert!(
       summary
         .to_string()

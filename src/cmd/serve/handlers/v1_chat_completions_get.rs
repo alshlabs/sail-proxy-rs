@@ -32,8 +32,13 @@ pub async fn v1_chat_completions_post(
   let bytes = match uhttp::body::bytes(&mut req.body).await {
     Ok(bytes) => bytes,
     Err(error) => {
-      summary.proxy_error("read_body");
-      return Err(error.into());
+      return error_response(
+        res,
+        &mut summary,
+        400,
+        "invalid_request_error",
+        &error.into(),
+      );
     }
   };
   summary.in_bytes = bytes.len();
@@ -110,6 +115,7 @@ async fn handle_blocking(
     Err(error) => return error_response(res, &mut summary, 502, "server_error", &error),
   };
   summary.headers();
+  summary.created(&pending);
 
   let response = match wait_for_completion(&ctx, access_token, pending, &mut summary).await {
     Ok(response) => response,
@@ -1001,6 +1007,14 @@ mod tests {
     server: &uhttp::ServerHandle,
     model: &str,
   ) -> reqwest::Response {
+    post(server, model, true).await
+  }
+
+  async fn post(
+    server: &uhttp::ServerHandle,
+    model: &str,
+    stream: bool,
+  ) -> reqwest::Response {
     reqwest::Client::new()
       .post(format!(
         "http://{}/v1/chat/completions",
@@ -1009,7 +1023,7 @@ mod tests {
       .bearer_auth("k")
       .json(&json!({
         "model": model,
-        "stream": true,
+        "stream": stream,
         "messages": [{ "role": "user", "content": "x" }]
       }))
       .send()
@@ -1017,18 +1031,17 @@ mod tests {
       .unwrap()
   }
 
+  // Wall-clock deadline: paused tests fast-forward Tokio time while sockets are idle.
   async fn summary_line(logs: &Logs) -> String {
-    tokio::time::timeout(Duration::from_secs(60), async {
-      loop {
-        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-        if let Some(line) = text.lines().find(|line| line.contains(" outcome=")) {
-          return line.to_string();
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+      let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+      if let Some(line) = text.lines().find(|line| line.contains(" outcome=")) {
+        return line.to_string();
       }
-    })
-    .await
-    .unwrap()
+      assert!(std::time::Instant::now() < deadline, "no summary line");
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
   }
 
   #[tokio::test]
@@ -1079,6 +1092,31 @@ mod tests {
     assert!(after_disconnect > 0);
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert_eq!(polls.load(Ordering::SeqCst), after_disconnect);
+    server.shutdown();
+    sail.shutdown();
+  }
+
+  #[tokio::test]
+  async fn client_disconnect_from_blocking_flex_abandons_background_response() {
+    let (logs, _guard) = capture_logs();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let (sail_api_base, sail) = fake_background_sail(polls.clone()).await;
+    let server = proxy(sail_api_base).await;
+
+    let request = post(&server, "deepseek-flash-flex", false);
+    assert!(
+      tokio::time::timeout(Duration::from_millis(200), request)
+        .await
+        .is_err()
+    );
+
+    let line = summary_line(&logs).await;
+    assert!(line.contains(" sail_id=resp_f "), "{line}");
+    assert!(line.contains(" stream=false "), "{line}");
+    assert!(
+      line.ends_with(" outcome=client_disconnect upstream=abandoned_background"),
+      "{line}"
+    );
     server.shutdown();
     sail.shutdown();
   }
